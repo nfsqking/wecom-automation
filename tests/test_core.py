@@ -1,6 +1,8 @@
 """不启动企业微信即可运行的接口与数据处理检查。"""
 
 import unittest
+import itertools
+from types import SimpleNamespace
 from unittest.mock import patch
 from datetime import datetime
 
@@ -9,6 +11,34 @@ from wecom_automation._core import ElementNotFound, SendFailed, WorkWxHandler
 
 
 class PackageTests(unittest.TestCase):
+    def test_existing_uia_tree_and_restarted_process_need_no_patch(self):
+        handler = WorkWxHandler()
+        handler._pid = 41
+        window = object()
+        with patch.object(handler, "_main_handle", return_value=(123, 42)), patch.object(
+            handler, "_anchor", return_value=window
+        ), patch.object(handler, "_activate"), patch.object(handler, "_main_content_ready", return_value=True), patch(
+            "wecom_automation._core._UIAActivator.wake_window", return_value=False
+        ), patch("wecom_automation._core._UIAActivator.patch_once") as inject:
+            self.assertIs(handler.ensure_window(), window)
+            self.assertEqual(handler._pid, 42)
+            inject.assert_not_called()
+
+    def test_scroll_restored_after_message_parse_error(self):
+        handler = WorkWxHandler()
+        from unittest.mock import Mock
+        message_list = Mock()
+        message_list.GetChildren.side_effect = [[object()], [object()]]
+        handler.win_wechat = Mock()
+        handler.win_wechat.ListControl.return_value = message_list
+        with patch.object(handler, "ensure_window"), patch.object(handler, "_exists", return_value=True), patch.object(
+            handler, "_message_record", side_effect=[{"sender": "张三", "sender_time": None, "message": "正文"}, ValueError("解析失败")]
+        ), patch("wecom_automation._core.time.sleep"):
+            with self.assertRaises(ValueError):
+                handler._get_chat_msg_elements(sub_num=5)
+        message_list.WheelUp.assert_called_once()
+        message_list.WheelDown.assert_called_once()
+
     def test_public_api(self):
         self.assertEqual(wecom_automation.__all__, (
             "get_session_name", "get_session_list", "get_chat_msg",
@@ -75,7 +105,7 @@ class PackageTests(unittest.TestCase):
         )
         self.assertEqual(record, {
             "sender": "张三",
-            "business": "个微",
+            "business": "自己",
             "sender_time": "{}-9-18 15:34:43".format(datetime.now().year),
             "message_type": "消息",
             "message": "第一行\n第二行",
@@ -83,6 +113,60 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(WorkWxHandler._search_result_name(
             "测试群 (14) 外部 包含: 用户 (列表项目)", "群聊"
         ), "测试群")
+
+    def test_flat_message_types_and_leading_newline(self):
+        quoted = WorkWxHandler._flat_message_record("张三 12/10 9:05 回复  引用了 李四: 原文")
+        self.assertEqual(quoted["message_type"], "引用")
+        self.assertEqual(quoted["quote_message_sender"], "李四:")
+        self.assertEqual(quoted["quote_message"], "原文")
+        self.assertEqual(quoted["message"], "\n回复")
+        self.assertTrue(quoted["sender_time"].endswith("09:05:00"))
+        file = WorkWxHandler._flat_message_record("未下载 张三 12/10 9:05 文件 报告.pdf 2.5M")
+        self.assertEqual((file["sender"], file["message_type"], file["message"]),
+                         ("张三", "文件", "报告.pdf\n2.5M"))
+        record = WorkWxHandler._flat_message_record("张三 12/10 9:05\n第一行\n第二行")
+        self.assertEqual(record["message"], "\n第一行\n第二行")
+
+    def test_search_window_and_emoji_matching(self):
+        self.assertTrue(WorkWxHandler._is_search_window_candidate(2, 1, 42, 42, "WXWorkWindow", "", 2, 1))
+        self.assertFalse(WorkWxHandler._is_search_window_candidate(1, 1, 42, 42, "WXWorkWindow", "全局搜索", 1, 0))
+        self.assertTrue(WorkWxHandler._name_matches("测试<enormal_emoji=1>群", "测试😀群", False))
+        self.assertFalse(WorkWxHandler._name_matches("测试<enormal_emoji=1>群", "测试😀群", True))
+
+    def test_business_name_does_not_match_prefix(self):
+        handler = WorkWxHandler()
+        partial, expected = object(), object()
+        with patch.object(handler, "_descendants", return_value=[partial, expected]), patch.object(
+            handler, "_control_text", side_effect=["测试企业分部", "测试企业 3 条未读"]
+        ):
+            self.assertIs(handler._descendant_by_text(object(), "测试企业", 20), expected)
+
+    def test_mentions_confirm_input_before_enter(self):
+        class Edit:
+            value = "正文"
+            keys = []
+
+            def GetValuePattern(self):
+                return SimpleNamespace(Value=self.value)
+
+            def SendKeys(self, keys, **kwargs):
+                self.keys.append(keys)
+                if keys == "{Ctrl}v":
+                    self.value += "@张三"
+
+        handler, edit = WorkWxHandler(), Edit()
+        with patch.object(handler, "_chat_input", return_value=edit), patch.object(handler, "_clip_set"):
+            handler._noiminee(nominee_list=["张三"])
+        self.assertEqual(edit.keys, ["{Ctrl}v", "{Enter}"])
+        with patch.object(handler, "_chat_input", return_value=edit), patch.object(handler, "_clip_set"), patch.object(
+            handler, "_control_text", return_value="正文"
+        ), patch("wecom_automation._core.time.monotonic", side_effect=itertools.count(step=2)):
+            edit.keys = []
+            with self.assertRaises(SendFailed):
+                handler._noiminee(nominee_list=["张三"])
+            self.assertEqual(edit.keys, ["{Ctrl}v"] * 3)
+        with self.assertRaises(ValueError):
+            handler._noiminee(nominee_list=[" "])
 
     def test_virtual_chat_pages_preserve_repeated_messages(self):
         first = {"message": "第一条"}

@@ -7,8 +7,9 @@
 - Windows、Python 3.9 或更新版本。
 - 企业微信桌面客户端已启动并登录。首次连接会尝试激活 UIA 树；该过程会修改运行中的企业微信进程内存，需要相应权限。
 - 安装时自动安装 `uiautomation`、`pefile` 和 `pywin32`。
+- UIA 热激活补丁仅支持 x86（32 位）企业微信客户端；这是客户端架构要求，不代表必须使用 32 位 Python。已有可用 UIA 树时直接使用，无需安装补丁。
 
-当前发布版本为 [0.2.0](https://pypi.org/project/wecom-automation/0.2.0/)，wheel 和源码包均已上传到 [PyPI](https://pypi.org/project/wecom-automation/)。使用 pip 安装：
+已发布的版本、wheel 和源码包见 [PyPI](https://pypi.org/project/wecom-automation/)。使用 pip 安装：
 
 ```powershell
 python -m pip install wecom-automation
@@ -52,6 +53,17 @@ messages = get_chat_msg(sub_num=50)
 # 只使用 UIA 读取，不访问数据库：
 uia_messages = get_chat_msg(sub_num=50, use_elements=True)
 ```
+
+## 0.2.1 更新说明
+
+- 找不到足够容纳 65 字节补丁的代码洞时，改为分配独立进程内存；不再因为最长空隙只有 62 字节就直接失败。
+- 增加补丁校验、入口写入失败回滚及独立内存释放，并修正 x86 跳转地址回绕。
+- 优先使用已展开的 UIA 树；改善新版搜索窗口识别和标题读取。
+- 同步扁平消息的引用、文件、图片、视频和“自己发送”识别，保留正文开头的换行。
+- 包含匹配兼容界面中的表情占位符；精准匹配仍严格匹配。@成员时最多重试三次并确认文字已输入，失败则取消发送。
+- 企业切换按完整名称匹配；UIA 历史记录解析异常时也会尝试恢复滚动位置。
+
+本节描述 `0.2.1` 的更新；尚未实测验证企业微信 `5.0.2.6008` 的完整功能兼容性。
 
 ## 0.2.0 更新与升级说明
 

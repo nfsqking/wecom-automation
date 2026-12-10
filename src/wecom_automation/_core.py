@@ -11,6 +11,7 @@ import logging
 import re
 import struct
 import time
+import unicodedata
 from collections import Counter
 from datetime import datetime
 
@@ -84,6 +85,13 @@ _K32.VirtualProtectEx.argtypes = [
     wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wt.DWORD,
     ctypes.POINTER(wt.DWORD),
 ]
+_K32.VirtualAllocEx.argtypes = [
+    wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wt.DWORD, wt.DWORD,
+]
+_K32.VirtualAllocEx.restype = ctypes.c_void_p
+_K32.VirtualFreeEx.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wt.DWORD]
+_K32.FlushInstructionCache.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t]
+_K32.CloseHandle.argtypes = [wt.HANDLE]
 _PSAPI.EnumProcessModulesEx.argtypes = [
     wt.HANDLE, ctypes.POINTER(ctypes.c_void_p), wt.DWORD,
     ctypes.POINTER(wt.DWORD), wt.DWORD,
@@ -148,6 +156,31 @@ class _RemoteProcess(object):
         if self.handle:
             _K32.CloseHandle(self.handle)
             self.handle = None
+
+    def allocate(self, size):
+        # MEM_COMMIT | MEM_RESERVE，先写入，再切换为只读可执行。
+        address = _K32.VirtualAllocEx(self.handle, None, size, 0x3000, 0x04)
+        if not address:
+            raise UIAActivationError(
+                "无可用代码洞穴，VirtualAllocEx 分配 UIA 补丁内存失败 err={}".format(
+                    ctypes.GetLastError()
+                )
+            )
+        return address
+
+    def free(self, address):
+        if not _K32.VirtualFreeEx(self.handle, address, 0, 0x8000):
+            raise UIAActivationError(
+                "VirtualFreeEx 失败 @0x{:x} err={}".format(
+                    address, ctypes.GetLastError()
+                )
+            )
+
+    def flush(self, address, size):
+        if not _K32.FlushInstructionCache(self.handle, address, size):
+            raise UIAActivationError(
+                "FlushInstructionCache 失败 @0x{:x}".format(address)
+            )
 
 
 class _UIAActivator(object):
@@ -309,7 +342,8 @@ class _UIAActivator(object):
             if remote is None or remote.read(image_base + rva, min_length) == pattern:
                 return rva
             offset = end
-        raise UIAActivationError("WXWork.exe 中未找到可用代码洞穴")
+        # 5.0.12 可能仅有一处洞穴，主窗口使用后，搜索等窗口需独立分配。
+        return None
 
     @staticmethod
     def _resolves_to(remote, address, target, exe_base, exe_size):
@@ -351,6 +385,11 @@ class _UIAActivator(object):
             raise UIAActivationError("HandleMessage 不在 WXWork.exe .text 内")
         head = remote.read(address, 6)
         if head[0] == 0xE9:
+            destination = (address + 5 + struct.unpack("<i", head[1:5])[0]) & 0xFFFFFFFF
+            expected = cls._build_stub(address, destination, slot * 4)
+            # 补丁既可能位于 EXE 洞穴，也可能位于 VirtualAllocEx 分配的区域。
+            if remote.read(destination, len(expected)) != expected:
+                raise UIAActivationError("HandleMessage 已被未知补丁修改，取消覆盖")
             return address, True, slot
         body = head[2:] if head[:2] == b"\x66\x90" else head
         if body[:3] != b"\x55\x8b\xec":
@@ -374,13 +413,56 @@ class _UIAActivator(object):
         stub += bytes.fromhex("83c408")
         fallthrough = len(stub)
         stub += b"\x55\x8b\xec"
-        stub += b"\xe9" + struct.pack("<i", back - (cave_va + len(stub) + 5))
+        # x86 rel32 按 32 位回绕，独立分配的地址可能相距超过 2GB。
+        stub += b"\xe9" + struct.pack(
+            "<I", (back - (cave_va + len(stub) + 5)) & 0xFFFFFFFF
+        )
         handled = len(stub)
         stub += bytes.fromhex("83c408c20c00")
         stub[jump1 + 1] = (fallthrough - (jump1 + 2)) & 0xFF
         stub[jump2 + 1] = (fallthrough - (jump2 + 2)) & 0xFF
         stub[jump3 + 1] = (handled - (jump3 + 2)) & 0xFF
         return bytes(stub)
+
+    @classmethod
+    def _install_stub(cls, remote, entry_va, cave_va, call_offset):
+        allocated = cave_va is None
+        if allocated:
+            cave_va = remote.allocate(len(cls._build_stub(entry_va, 0, call_offset)))
+        entry_touched = False
+        old_cave = None
+        try:
+            stub = cls._build_stub(entry_va, cave_va, call_offset)
+            original = remote.read(entry_va, 5)
+            if not allocated:
+                old_cave = remote.protect(cave_va, len(stub), 0x40)
+            remote.write(cave_va, stub)
+            if allocated:
+                remote.protect(cave_va, len(stub), 0x20)  # PAGE_EXECUTE_READ
+            remote.flush(cave_va, len(stub))
+            jump = b"\xe9" + struct.pack(
+                "<I", (cave_va - (entry_va + 5)) & 0xFFFFFFFF
+            )
+            old_entry = remote.protect(entry_va, len(jump), 0x40)
+            try:
+                # 写入可能部分成功；只有完整回滚后才能释放补丁内存。
+                entry_touched = True
+                try:
+                    remote.write(entry_va, jump)
+                    remote.flush(entry_va, len(jump))
+                except Exception:
+                    remote.write(entry_va, original)
+                    remote.flush(entry_va, len(original))
+                    entry_touched = False
+                    raise
+            finally:
+                remote.protect(entry_va, len(jump), old_entry)
+        finally:
+            if old_cave is not None:
+                remote.protect(cave_va, len(stub), old_cave)
+            if allocated and not entry_touched:
+                remote.free(cave_va)
+        # 安装成功的独立内存保留到目标进程退出，重复调用复用入口跳转。
 
     @classmethod
     def patch_once(cls, dry_run=False, hwnd=None):
@@ -401,6 +483,8 @@ class _UIAActivator(object):
             exe_base, exe_path = modules["wxwork.exe"]
             duilib_pe = pefile.PE(duilib_path, fast_load=True)
             exe_pe = pefile.PE(exe_path, fast_load=True)
+            if any(pe.FILE_HEADER.Machine != 0x14C for pe in (duilib_pe, exe_pe)):
+                raise UIAActivationError("当前 UIA 补丁仅支持 x86 企业微信，取消注入")
             text = next(section for section in exe_pe.sections if b".text" in section.Name)
             exe_text = (
                 text.VirtualAddress,
@@ -415,9 +499,11 @@ class _UIAActivator(object):
             cave_va = None
             if not already:
                 stub_length = len(cls._build_stub(0x1000, 0x2000, 0))
-                cave_va = exe_base + cls._find_cave_rva(
+                cave_rva = cls._find_cave_rva(
                     exe_pe, stub_length, remote, exe_base
                 )
+                if cave_rva is not None:
+                    cave_va = exe_base + cave_rva
             if dry_run:
                 return pid
             current = b"".join(remote.read(duilib_base + rva, 1) for rva in flag_rvas)
@@ -425,21 +511,7 @@ class _UIAActivator(object):
                 for rva in flag_rvas:
                     remote.write(duilib_base + rva, b"\x01")
             if not already:
-                stub = cls._build_stub(handle_message, cave_va, slot * 4)
-                old_cave = remote.protect(cave_va & ~0xFFF, 0x2000, 0x40)
-                old_entry = remote.protect(handle_message & ~0xFFF, 0x1000, 0x40)
-                try:
-                    remote.write(cave_va, stub)
-                    remote.write(
-                        handle_message,
-                        b"\xe9" + struct.pack(
-                            "<i", cave_va - (handle_message + 5)
-                        ),
-                    )
-                    _K32.FlushInstructionCache(remote.handle, None, 0)
-                finally:
-                    remote.protect(cave_va & ~0xFFF, 0x2000, old_cave)
-                    remote.protect(handle_message & ~0xFFF, 0x1000, old_entry)
+                cls._install_stub(remote, handle_message, cave_va, slot * 4)
         finally:
             remote.close()
         if not cls.wake_window(hwnd):
@@ -620,14 +692,16 @@ class WorkWxHandler(object):
         hwnd, pid = self._main_handle()
         if not hwnd:
             raise WindowNotFound("未找到企业微信，请先启动并登录客户端")
-        if self._pid == pid:
-            if not wake or _UIAActivator.wake_window(hwnd):
-                window = self._anchor(hwnd)
-                if window is not None:
-                    self._activate(window)
-                    if not wake or self._main_content_ready(window):
-                        self.win_wechat = window
-                        return window
+        if wake or self._pid == pid:
+            if wake:
+                _UIAActivator.wake_window(hwnd)
+            window = self._anchor(hwnd)
+            if window is not None:
+                self._activate(window)
+                if not wake or self._main_content_ready(window):
+                    self.win_wechat = window
+                    self._pid = pid
+                    return window
         if not wake:
             raise WindowNotFound("企业微信窗口存在，但 UIA 树尚未激活")
         old_timeout = self.timeout
@@ -681,9 +755,9 @@ class WorkWxHandler(object):
         for control in self._descendants(root, max_depth):
             if name is not None and self._safe_attr(control, "Name") != name:
                 continue
-            value = self._normalized_name(
+            value = self._without_unread(self._normalized_name(
                 self._control_text(control, include_children=False)
-            )
+            ))
             if self._name_matches(value, text, exact=True):
                 return control
         return None
@@ -725,7 +799,10 @@ class WorkWxHandler(object):
             for hwnd in matches:
                 try:
                     if hwnd not in activated:
-                        _UIAActivator.patch_once(hwnd=hwnd)
+                        _UIAActivator.wake_window(hwnd)
+                        probe = self._anchor(hwnd)
+                        if probe is None or not self._main_content_ready(probe):
+                            _UIAActivator.patch_once(hwnd=hwnd)
                         activated.add(hwnd)
                     window = self._anchor(hwnd)
                     if window is not None and (ready is None or ready(window)):
@@ -738,21 +815,97 @@ class WorkWxHandler(object):
             message = "{}：{}".format(message, last_error)
         raise ElementNotFound(message)
 
-    def _search_window(self, timeout=4.0):
-        return self._uia_window(
-            lambda class_name, title: (
-                title == "全局搜索" or class_name.startswith("SearchTabWnd")
-            ),
-            timeout,
-            error_message="未找到或无法激活全局搜索窗口的 UIA 树",
+    @staticmethod
+    def _is_search_window_candidate(hwnd, main_hwnd, pid, main_pid,
+                                    class_name, title, foreground, owner):
+        known = "全局搜索" in title or class_name.lower().startswith("searchtabwnd")
+        generic = class_name.lower() in ("wxworkwindow", "weworkwindow")
+        return hwnd != main_hwnd and (
+            known
+            or generic and (pid == main_pid or hwnd == foreground or owner == main_hwnd)
         )
+
+    def _search_window(self, timeout=4.0):
+        main_hwnd, main_pid = _UIAActivator.find_main_window()
+        if not main_hwnd:
+            raise WindowNotFound("未找到企业微信主窗口")
+        deadline = time.time() + float(timeout)
+        activated = set()
+        last_error = None
+        while time.time() < deadline:
+            matches = []
+            foreground = win32gui.GetForegroundWindow()
+
+            def collect(hwnd, _):
+                try:
+                    class_name = win32gui.GetClassName(hwnd)
+                    title = win32gui.GetWindowText(hwnd)
+                    pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+                    owner = win32gui.GetWindow(hwnd, win32con.GW_OWNER)
+                    if win32gui.IsWindowVisible(hwnd) and self._is_search_window_candidate(
+                        hwnd, main_hwnd, pid, main_pid, class_name, title,
+                        foreground, owner,
+                    ):
+                        matches.append((
+                            (
+                                "全局搜索" in title,
+                                class_name.lower().startswith("searchtabwnd"),
+                                hwnd == foreground,
+                                pid == main_pid,
+                                owner == main_hwnd,
+                            ),
+                            hwnd,
+                        ))
+                except Exception:
+                    pass
+
+            win32gui.EnumWindows(collect, None)
+            for _, hwnd in sorted(matches, reverse=True):
+                try:
+                    if hwnd not in activated:
+                        _UIAActivator.wake_window(hwnd)
+                        probe = self._anchor(hwnd)
+                        if probe is None or not self._main_content_ready(probe):
+                            _UIAActivator.patch_once(hwnd=hwnd)
+                        activated.add(hwnd)
+                    else:
+                        _UIAActivator.wake_window(hwnd)
+                    window = auto.ControlFromHandle(hwnd)
+                    stack = list(window.GetChildren())
+                    count = 0
+                    while stack and count < 200:
+                        control = stack.pop()
+                        count += 1
+                        name = str(getattr(control, "Name", "") or "")
+                        class_name = str(getattr(control, "ClassName", "") or "")
+                        if (
+                            name in ("search_edit", "content_layout")
+                            or name.startswith("SearchTabHeaderOption")
+                            or class_name.lower().startswith("searchtab")
+                        ):
+                            return window
+                        try:
+                            stack.extend(control.GetChildren())
+                        except Exception:
+                            pass
+                    if count >= 8:
+                        return window
+                except Exception as error:
+                    last_error = error
+            time.sleep(0.1)
+        message = "未找到或无法激活企业微信全局搜索窗口"
+        if last_error is not None:
+            message = "{}：{}".format(message, last_error)
+        raise ElementNotFound(message)
 
     def _open_global_search(self, keyword, find_type):
         window = self.ensure_window()
         self._activate(window)
         auto.SendKeys("{Ctrl}{Alt}f", waitTime=0.05)
         search_window = self._search_window()
-        search_ele = search_window.EditControl(searchDepth=20, Name="")
+        search_ele = self._control(search_window, searchDepth=20, Name="search_edit")
+        if search_ele is None:
+            search_ele = search_window.EditControl(searchDepth=20, Name="")
         if not self._exists(search_ele, 0.5):
             raise ElementNotFound("未找到全局搜索输入框")
         self._paste_into(search_ele, keyword, clear=True)
@@ -791,7 +944,27 @@ class WorkWxHandler(object):
     def _name_matches(value, keyword, exact):
         value = str(value or "").replace(" ", "")
         keyword = str(keyword or "").replace(" ", "")
-        return value == keyword if exact else keyword in value
+        return value == keyword if exact else WorkWxHandler._include_name_matches(value, keyword)
+
+    @staticmethod
+    def _include_name_matches(actual, expected):
+        actual = actual.replace(" ", "")
+        expected = expected.replace(" ", "")
+        if expected in actual:
+            return True
+        actual, emoji_count = re.subn(r"<enormal_emoji=\d+>", "", actual)
+        if not emoji_count:
+            return False
+        # shortcut: 表情编号无法还原原字符，仅在包含规则下忽略表情；需区分表情时应补充映射。
+        actual, expected = (
+            "".join(
+                char for char in value
+                if unicodedata.category(char) not in ("So", "Sk")
+                and char not in "\u200d\ufe0e\ufe0f"
+            )
+            for value in (actual, expected)
+        )
+        return bool(expected) and expected in actual
 
     @staticmethod
     def _search_result_name(value, find_type, expected=None):
@@ -972,6 +1145,11 @@ class WorkWxHandler(object):
         self.ensure_window()
         header = self._control(self.win_wechat, searchDepth=30, Name="chat_head_view")
         if header is not None:
+            for marker in ("title_name", "title"):
+                title = self._control(header, searchDepth=8, Name=marker)
+                value = self._control_text(title, fallback_name=False)
+                if value:
+                    return self._normalized_name(value)
             title = self._control(header, searchDepth=8, ControlType=auto.ControlType.TextControl)
             if title is not None:
                 value = self._control_text(title)
@@ -1009,15 +1187,27 @@ class WorkWxHandler(object):
         nominee_list = nominee_list or []
         if not isinstance(nominee_list, list):
             raise TypeError("nominee_list 必须是列表类型")
-        mentions = ["@"] if notify_all else [
-            "@" + str(item).strip() for item in nominee_list
-            if str(item).strip()
-        ]
-        edit = self._chat_input()
+        if not notify_all and any(not str(item).strip() for item in nominee_list):
+            raise ValueError("提醒人员不能为空")
+        mentions = ["@"] if notify_all else ["@" + str(item).strip() for item in nominee_list]
         for mention in mentions:
-            self._clip_set(mention)
-            edit.SendKeys("{Ctrl}v", waitTime=0.05)
-            time.sleep(0.2)
+            edit = self._chat_input()
+            original = self._control_text(edit, include_children=False, fallback_name=False).count(mention)
+            for attempt in range(3):
+                edit = self._chat_input()
+                if self._control_text(edit, include_children=False, fallback_name=False).count(mention) > original:
+                    break
+                self._clip_set(mention)
+                edit.SendKeys("{Ctrl}v", waitTime=0.05)
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    if self._control_text(edit, include_children=False, fallback_name=False).count(mention) > original:
+                        break
+                    time.sleep(0.05)
+                if self._control_text(edit, include_children=False, fallback_name=False).count(mention) > original:
+                    break
+            else:
+                raise SendFailed("连续3次未能输入 [{}]，已取消发送".format(mention))
             edit.SendKeys("{Enter}", waitTime=0.05)
 
     def _ensure_target(self, name, find_match, find_type, check_unique):
@@ -1083,9 +1273,7 @@ class WorkWxHandler(object):
             ready=popup_ready,
             error_message="未找到或无法激活企业列表弹窗的 UIA 树",
         )
-        business_ele = self._control(
-            popup, timeout=1, searchDepth=20, SubName=business
-        )
+        business_ele = self._descendant_by_text(popup, str(business).strip(), max_depth=20)
         if business_ele is None:
             raise ElementNotFound("未找到企业 [{}]".format(business))
         if self._safe_attr(business_ele, "Name") == "corp_name":
@@ -1193,33 +1381,71 @@ class WorkWxHandler(object):
                 business = "个微" if label == "微信" else label
         return sender.strip() or None, business
 
+    @staticmethod
+    def _flat_message_content(message):
+        """将新版可访问文本转换为旧版元素输出的类型和引用字段顺序。"""
+        quote = re.fullmatch(r"([\s\S]*?)  引用了 ([^\n]+?): ([\s\S]*)", message)
+        if quote:
+            body = quote.group(1)
+            if not body.startswith("\n"):
+                body = "\n" + body
+            return [quote.group(2).rstrip("：:") + ":", quote.group(3), body], "引用"
+        if message == "图片":
+            return [], "图片"
+        file = re.fullmatch(r"文件 (.+) (\d+(?:\.\d+)?[BKMGTP])", message, re.S)
+        if file:
+            return [file.group(1), file.group(2)], "文件"
+        video = re.fullmatch(r"视频(?: (\d{1,2}:\d{2}(?::\d{2})?))?", message)
+        if video:
+            return ([video.group(1)] if video.group(1) else []), "视频"
+        return ([message] if message else []), "消息"
+
     @classmethod
     def _flat_message_record(cls, value):
         match = re.match(
             r"^(.+?)\s+((?:(?:\d{4}[/-])?\d{1,2}[/-]\d{1,2})\s+"
-            r"\d{1,2}:\d{2}(?::\d{2})?)\s*([\s\S]*)$",
+            r"\d{1,2}:\d{2}(?::\d{2})?)[ \t]?([\s\S]*)$",
             str(value or "").strip(),
         )
         if not match:
             return None
         sender, sender_time, message = match.groups()
-        sender, business = cls._sender_and_business(sender)
+        own_message = bool(re.search(r"(?:^|\s+)\d+\s*人已读\s*$", message))
+        business = "自己" if own_message else "内部"
+        if "<i common/" in sender:
+            sender, metadata = sender.split("<i common/", 1)
+            labels = re.findall(r"(?<=\[text=')(.+?)(?=')", metadata)
+            if labels:
+                business = "个微" if labels[0] == "微信" else labels[0]
+        elif "@" in sender:
+            # 新版身份标记位于日期前的发送人字段，正文中的 @ 不参与解析。
+            sender_name, _, label = sender.rpartition("@")
+            if sender_name.strip() and label.strip():
+                sender = sender_name.strip()
+                label = label.strip()
+                business = "个微" if label == "微信" else label
+        if own_message:
+            business = "自己"
         sender_time = sender_time.replace("/", "-")
         if sender_time.split(" ", 1)[0].count("-") == 1:
             sender_time = "{}-{}".format(datetime.now().year, sender_time)
+        date, clock = sender_time.split(" ", 1)
+        clock_parts = clock.split(":")
+        sender_time = "{} {:02}:{:02}:{:02}".format(
+            date, int(clock_parts[0]), int(clock_parts[1]), int(clock_parts[2]) if len(clock_parts) > 2 else 0)
         message = re.sub(
             r"\s*[\(（](?:列表项目|列表项)[\)）]\s*$", "", message
         ).rstrip()
-        message = re.sub(
-            r"(?:^|\s+)\d+\s*人已读\s*$", "", message
-        ).rstrip()
-        return {
-            "sender": sender,
-            "business": business,
-            "sender_time": sender_time,
-            "message_type": "消息",
-            "message": message,
-        }
+        message = re.sub(r"(?:^|\s+)\d+\s*人已读\s*$", "", message).rstrip()
+        if message.startswith("文件 "):
+            sender = re.sub(r"^(?:未下载|下载中|下载失败)\s+", "", sender)
+        texts, kind = cls._flat_message_content(message)
+        record = {"sender": sender.strip() or None, "sender_time": sender_time,
+                  "business": business, "message_type": kind}
+        if kind == "引用":
+            record["quote_message_sender"], record["quote_message"], *texts = texts
+        record["message"] = "\n".join(texts)
+        return record
 
     def _message_content(self, root, fallback):
         markers = {
@@ -1367,7 +1593,7 @@ class WorkWxHandler(object):
                 counts[key] -= 1
             else:
                 merged.append(record)
-        return merged
+        return sorted(merged, key=lambda record: _parse_dt(record.get("sender_time")) or datetime.min)
 
     def _get_chat_msg_elements(self, sub_num=0, start_time=None, end_time=None):
         limit = 10000000 if start_time or end_time else int(sub_num or 10000000)
@@ -1383,23 +1609,30 @@ class WorkWxHandler(object):
         unchanged = 0
         scroll_count = 0
         collected = []
-        while scroll_count < 100:
-            regions = message_list.GetChildren()
-            page = [self._message_record(region) for region in regions]
-            page = [record for record in page if record is not None]
-            merged = self._merge_chat_pages(page, collected)
-            unchanged = unchanged + 1 if merged == collected else 0
-            collected = merged
-            first_time = _parse_dt(collected[0].get("sender_time")) if collected else None
-            if (len(collected) >= limit or unchanged >= 3
-                    or (start_time and first_time and first_time < _parse_dt(start_time))):
-                break
-            try:
-                message_list.WheelUp(wheelTimes=10)
-            except Exception:
-                break
-            scroll_count += 1
-            time.sleep(0.15)
+        try:
+            while scroll_count < 100:
+                regions = message_list.GetChildren()
+                page = [self._message_record(region) for region in regions]
+                page = [record for record in page if record is not None]
+                merged = self._merge_chat_pages(page, collected)
+                unchanged = unchanged + 1 if merged == collected else 0
+                collected = merged
+                first_time = _parse_dt(collected[0].get("sender_time")) if collected else None
+                if (len(collected) >= limit or unchanged >= 3
+                        or (start_time and first_time and first_time < _parse_dt(start_time))):
+                    break
+                try:
+                    message_list.WheelUp(wheelTimes=10)
+                except Exception:
+                    break
+                scroll_count += 1
+                time.sleep(0.15)
+        finally:
+            for _ in range(scroll_count):
+                try:
+                    message_list.WheelDown(wheelTimes=10)
+                except Exception:
+                    break
         records = []
         for record in collected:
             if record["sender"] is None:
@@ -1429,11 +1662,6 @@ class WorkWxHandler(object):
                 if not end or not _parse_dt(item["sender_time"])
                 or _parse_dt(item["sender_time"]) <= end
             ]
-        for _ in range(scroll_count):
-            try:
-                message_list.WheelDown(wheelTimes=10)
-            except Exception:
-                break
         return records
 
     def _check_send_success(self):
