@@ -7,9 +7,11 @@
 import ctypes
 import ctypes.wintypes as wt
 import os
+import logging
 import re
 import struct
 import time
+from collections import Counter
 from datetime import datetime
 
 import uiautomation as auto
@@ -893,6 +895,12 @@ class WorkWxHandler(object):
         name = str(name).strip()
         if find_type not in ("联系人", "群聊"):
             raise ValueError("查找类型必须是 联系人 或 群聊")
+        if find_type == "群聊" and _is_exact(find_match):
+            try:
+                self.open_group_chat(name)
+                return self.get_session_name()
+            except Exception as error:
+                logging.getLogger(__name__).info("深链打开群聊失败，回退 UIA 搜索：%s", error)
         search_window, results = self._list_results(name, find_type)
         exact = _is_exact(find_match)
         normalized_phone = re.sub(r"\s+", "", name)
@@ -941,8 +949,34 @@ class WorkWxHandler(object):
             raise SendFailed("未找到消息输入框")
         return edit
 
+    def open_group_chat(self, name, data_dir=None, timeout=6.0):
+        """深链打开当前账号的唯一同名群，并用 UIA 等待会话切换。"""
+        from . import _database
+
+        if float(timeout) <= 0:
+            raise ValueError("timeout 必须大于 0")
+        self.ensure_window()
+        info = _database.find_group_roomid(name, data_dir=data_dir, pid=self._pid)
+        _database.open_link(info["link"])
+        deadline = time.monotonic() + float(timeout)
+        while time.monotonic() < deadline:
+            title = self.get_session_name()
+            expected = str(name).strip()
+            if (title == expected or re.sub(r"\s*[（(]\d+[)）]$", "", title or "").strip() == expected) and self.get_session_type():
+                info["opened"] = True
+                return info
+            time.sleep(0.2)
+        raise ElementNotFound("深链已调用，但 UIA 未确认切换到目标群 [{}]".format(name))
+
     def get_session_name(self):
         self.ensure_window()
+        header = self._control(self.win_wechat, searchDepth=30, Name="chat_head_view")
+        if header is not None:
+            title = self._control(header, searchDepth=8, ControlType=auto.ControlType.TextControl)
+            if title is not None:
+                value = self._control_text(title)
+                if value:
+                    return self._normalized_name(value)
         try:
             control = self.win_wechat.Control(searchDepth=30, SubName="聊天信息")
             for _ in range(8):
@@ -1298,7 +1332,44 @@ class WorkWxHandler(object):
         record["message"] = "\n".join(texts)
         return record
 
-    def get_chat_msg(self, sub_num=0, start_time=None, end_time=None):
+    def get_chat_msg(self, sub_num=0, start_time=None, end_time=None, use_elements=False):
+        """优先数据库读取；失败回退 UIA，use_elements=True 强制 UIA。"""
+        sub_num = int(sub_num or 0)
+        if sub_num < 0:
+            raise ValueError("sub_num 不能为负数")
+        for value in (start_time, end_time):
+            if value and _parse_dt(value) is None:
+                raise ValueError("时间格式必须为 YYYY-MM-DD HH:MM[:SS]")
+        if start_time and end_time and _parse_dt(start_time) > _parse_dt(end_time):
+            raise ValueError("start_time 不能晚于 end_time")
+        if not use_elements:
+            try:
+                from . import _database
+
+                title = self.get_session_name()
+                return _database.read_current_chat(self._pid, title, sub_num, start_time, end_time)
+            except Exception as error:
+                logging.getLogger(__name__).info("数据库读取失败，回退 UIA：%s", error)
+        return self._get_chat_msg_elements(sub_num, start_time, end_time)
+
+    @staticmethod
+    def _merge_chat_pages(older, existing):
+        if not existing:
+            return older
+        for count in range(min(len(older), len(existing)), 0, -1):
+            if older[-count:] == existing[:count]:
+                return older[:-count] + existing
+        counts = Counter(tuple(sorted(record.items())) for record in older)
+        merged = list(older)
+        for record in existing:
+            key = tuple(sorted(record.items()))
+            if counts[key]:
+                counts[key] -= 1
+            else:
+                merged.append(record)
+        return merged
+
+    def _get_chat_msg_elements(self, sub_num=0, start_time=None, end_time=None):
         limit = 10000000 if start_time or end_time else int(sub_num or 10000000)
         self.ensure_window()
         try:
@@ -1309,34 +1380,20 @@ class WorkWxHandler(object):
             raise ElementNotFound("未找到聊天消息列表") from error
         if not self._exists(message_list, 1):
             raise ElementNotFound("未找到聊天消息列表")
-        previous_count = -1
         unchanged = 0
         scroll_count = 0
-        regions = []
+        collected = []
         while scroll_count < 100:
             regions = message_list.GetChildren()
-            if start_time and regions:
-                try:
-                    first = self._message_record(regions[0])
-                    first_time = first and first.get("sender_time")
-                    if (
-                        first_time
-                        and _parse_dt(first_time)
-                        and _parse_dt(start_time)
-                        and _parse_dt(first_time) < _parse_dt(start_time)
-                    ):
-                        break
-                except Exception:
-                    pass
-            if len(regions) >= limit:
+            page = [self._message_record(region) for region in regions]
+            page = [record for record in page if record is not None]
+            merged = self._merge_chat_pages(page, collected)
+            unchanged = unchanged + 1 if merged == collected else 0
+            collected = merged
+            first_time = _parse_dt(collected[0].get("sender_time")) if collected else None
+            if (len(collected) >= limit or unchanged >= 3
+                    or (start_time and first_time and first_time < _parse_dt(start_time))):
                 break
-            if len(regions) == previous_count:
-                unchanged += 1
-                if unchanged >= 3:
-                    break
-            else:
-                unchanged = 0
-            previous_count = len(regions)
             try:
                 message_list.WheelUp(wheelTimes=10)
             except Exception:
@@ -1344,10 +1401,7 @@ class WorkWxHandler(object):
             scroll_count += 1
             time.sleep(0.15)
         records = []
-        for region in regions:
-            record = self._message_record(region)
-            if record is None:
-                continue
+        for record in collected:
             if record["sender"] is None:
                 if not records:
                     continue

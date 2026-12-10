@@ -13,9 +13,14 @@ def get_session_list(session_tag, wheel_times=3):
     return _work_wx.get_session_list(session_tag, int(wheel_times))
 
 
-def get_chat_msg(sub_num=0, start_time=None, end_time=None):
+def get_chat_msg(sub_num=0, start_time=None, end_time=None, use_elements=False):
     """获取当前会话的聊天记录。"""
-    return _work_wx.get_chat_msg(sub_num, start_time, end_time)
+    return _work_wx.get_chat_msg(sub_num, start_time, end_time, use_elements=use_elements)
+
+
+def open_group_chat(name, data_dir=None, timeout=6.0):
+    """按完整群名使用深链打开群聊，并通过 UIA 确认。"""
+    return _work_wx.open_group_chat(name, data_dir=data_dir, timeout=timeout)
 
 
 def find_contact(name, find_match="相等", find_type="群聊", check_unique=False):
@@ -48,7 +53,7 @@ def send_message(name, text, find_match, find_type, send_by_clip=False,
     )
 
 
-def send_clip(name, find_match="相等", find_type="群聊", check_unique=True):
+def send_clip(name=None, find_match="相等", find_type="群聊", check_unique=True):
     """发送剪贴板中的内容。"""
     return _work_wx.send_clip(name, find_match, find_type, check_unique)
 

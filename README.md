@@ -1,6 +1,6 @@
 # wecom-automation
 
-基于 Windows UI Automation（UIA）的企业微信桌面端自动化 Python 包，提供会话查询、聊天记录读取、联系人查找、消息发送和企业切换。
+基于 Windows UI Automation（UIA）的企业微信桌面端自动化 Python 包，提供会话查询、聊天记录读取、联系人查找、消息发送和企业切换。自 `0.2.0` 起，支持本地数据库读取聊天记录和深链打开群聊；界面定位、点击和输入继续使用 UIA。
 
 ## 运行要求与安装
 
@@ -8,10 +8,22 @@
 - 企业微信桌面客户端已启动并登录。首次连接会尝试激活 UIA 树；该过程会修改运行中的企业微信进程内存，需要相应权限。
 - 安装时自动安装 `uiautomation`、`pefile` 和 `pywin32`。
 
-项目已发布到 [PyPI](https://pypi.org/project/wecom-automation/0.1.0/)。使用 pip 安装：
+当前发布版本为 [0.2.0](https://pypi.org/project/wecom-automation/0.2.0/)，wheel 和源码包均已上传到 [PyPI](https://pypi.org/project/wecom-automation/)。使用 pip 安装：
 
 ```powershell
 python -m pip install wecom-automation
+```
+
+从旧版本升级：
+
+```powershell
+python -m pip install --upgrade wecom-automation
+```
+
+数据库读取可选安装 AES 解密加速依赖；不安装时仍可使用内置实现：
+
+```powershell
+python -m pip install --upgrade "wecom-automation[database]"
 ```
 
 如需在本地修改源码，可在项目根目录以可编辑模式安装：
@@ -30,6 +42,28 @@ print(get_session_name())
 send_message("测试群", "你好", "相等", "群聊")
 ```
 
+通过深链打开当前账号的群聊并读取最近消息：
+
+```python
+from wecom_automation import get_chat_msg, open_group_chat
+
+open_group_chat("测试群")
+messages = get_chat_msg(sub_num=50)
+# 只使用 UIA 读取，不访问数据库：
+uia_messages = get_chat_msg(sub_num=50, use_elements=True)
+```
+
+## 0.2.0 更新与升级说明
+
+该版本已发布。需要固定版本时，可运行 `python -m pip install wecom-automation==0.2.0`。
+
+- `get_chat_msg()` 默认尝试本地数据库读取，失败后回退 UIA；原有三个位置参数保持兼容。若需保持原来的 UIA 读取方式，增加 `use_elements=True`。
+- 新增 `open_group_chat()`；`find_contact()` 精准查群时也会尝试深链，并在失败后回退 UIA 搜索。
+- 数据库和深链会核对当前窗口所属账号；无法唯一确定账号或会话时，不直接使用候选结果。
+- UIA 历史消息读取会合并滚动分页，并保留同页内重复发送的相同正文。
+- `get_chat_msg()` 现在会拒绝负数条数、无效时间和起止时间倒置。
+- 原数据库只读，数据库方式会在用户目录创建解密副本和密钥缓存，位置与配置见文末。
+
 ## 通用约定
 
 - `find_type` 可用值为 `"联系人"`、`"群聊"`。
@@ -39,6 +73,17 @@ send_message("测试群", "你好", "相等", "群聊")
 - UIA 元素定位随企业微信客户端版本变化；实际使用前请在目标版本完成真实界面测试。
 
 ## 公开方法
+
+| 方法 | 用途 |
+| --- | --- |
+| `get_session_name` | 读取当前会话名称。 |
+| `get_session_list` | 读取指定分组的会话名称列表。 |
+| `get_chat_msg` | 数据库优先或强制 UIA 读取当前会话消息。 |
+| `find_contact` | 查找并打开联系人或群聊，支持 UIA 搜索回退。 |
+| `open_group_chat` | 深链打开唯一匹配的群聊并用 UIA 确认。 |
+| `send_clip` | 发送系统剪贴板内容。 |
+| `send_message` | 发送文字，可提醒群成员。 |
+| `switch_business` | 切换企业。 |
 
 ### `get_session_name()`：获取当前窗口名称
 
@@ -68,17 +113,18 @@ for name in get_session_list("未读", wheel_times=3):
     print(name)
 ```
 
-### `get_chat_msg(sub_num=0, start_time=None, end_time=None)`：获取聊天记录
+### `get_chat_msg(sub_num=0, start_time=None, end_time=None, use_elements=False)`：获取聊天记录
 
-读取当前会话可访问的消息。读取时会向上滚动历史记录，完成后尝试滚回。
+默认读取当前会话所属账号的本地数据库，并合并已提交的 WAL 消息；数据库不可用、会话无法唯一匹配或遇到未知消息格式时，自动回退 UIA。数据库方式不滚动界面；UIA 方式会向上滚动历史记录，完成后尝试滚回。
 
 | 参数 | 说明 |
 | --- | --- |
 | `sub_num` | 最近消息的数量；默认 `0`，表示尽量读取所有可访问消息。 |
 | `start_time` | 可选起始时间，包含该时间点。 |
 | `end_time` | 可选结束时间，包含该时间点。 |
+| `use_elements` | 默认 `False`；设为 `True` 时跳过数据库，强制使用 UIA。 |
 
-时间格式为 `YYYY-MM-DD HH:MM:SS` 或 `YYYY-MM-DD HH:MM`。只要指定任一时间参数，当前实现就不按 `sub_num` 截取，而是按时间筛选。最多向上滚动 100 次；时间无法解析的记录不会因时间过滤而被排除，请传入有效时间字符串。
+时间格式为 `YYYY-MM-DD HH:MM:SS` 或 `YYYY-MM-DD HH:MM`。负数 `sub_num`、无效时间或起始时间晚于结束时间会抛出 `ValueError`。只要指定任一时间参数，就不按 `sub_num` 截取，而是按时间筛选。UIA 最多向上滚动 100 次，时间无法识别的记录会保留。两种方式均按从旧到新返回；数据库只包含客户端本地已有的消息。
 
 返回 `list[dict]`。每条记录包含以下字段：
 
@@ -95,6 +141,7 @@ for name in get_session_list("未读", wheel_times=3):
 from wecom_automation import get_chat_msg
 
 recent = get_chat_msg(sub_num=20)
+uia_records = get_chat_msg(sub_num=20, use_elements=True)
 within_range = get_chat_msg(
     start_time="2026-10-08 09:00:00",
     end_time="2026-10-08 18:00:00",
@@ -104,7 +151,7 @@ print(recent[-1] if recent else "没有读取到消息")
 
 ### `find_contact(name, find_match="相等", find_type="群聊", check_unique=False)`：查找联系人
 
-通过全局搜索打开联系人或群聊。如果当前会话名称和类型已匹配目标，直接返回当前会话名称，不重复搜索。
+精准查找群聊时，先从当前窗口所属账号的数据库查询唯一 roomid，再通过深链打开并用 UIA 确认名称和群聊类型；失败或同名群不唯一时回退全局搜索。联系人和包含匹配通过 UIA 全局搜索打开。如果当前会话名称和类型已匹配目标，直接返回当前会话名称，不重复搜索。
 
 | 参数 | 说明 |
 | --- | --- |
@@ -180,3 +227,32 @@ from wecom_automation import switch_business
 
 switch_business("示例企业")
 ```
+
+### `open_group_chat(name, data_dir=None, timeout=6.0)`：深链打开群聊
+
+按完整群名或群备注查询当前窗口所属账号的唯一群聊，通过 `wxwork://openconversation?roomid=...` 打开，并等待 UIA 确认名称和群聊类型。
+
+| 参数 | 说明 |
+| --- | --- |
+| `name` | 完整群名或群备注，不能为空。 |
+| `data_dir` | 可选账号 `Data` 目录，其中需包含 `session.db`；仍会核对是否属于当前窗口进程。 |
+| `timeout` | 深链调用后等待 UIA 确认的秒数，默认 `6.0`，必须大于零；不含数据库首次解密耗时。 |
+
+返回包含 `name`、`roomid`、`link`、`data_dir`、`database`、`opened=True` 的字典。无法确定账号、同名群不唯一、数据库不可用或 UIA 未确认切换时抛出异常；此接口自身不回退搜索，需自动回退时使用 `find_contact`。
+
+```python
+from wecom_automation import open_group_chat
+
+info = open_group_chat("测试群")
+print(info["roomid"])
+```
+
+## 数据库读取与缓存
+
+数据库实现移植自影刀项目的 `wework_group_opener.py`，支持其企业微信 5.x、4096 字节页面的 wxSQLite3 AES-128 格式。自动发现账号目录，并通过 Windows 文件占用信息核对当前窗口进程；无法唯一确定时回退 UIA（直接调用 `open_group_chat` 则抛出异常）。界面定位、点击、输入和发送仍使用 UIA。
+
+原数据库只读，解密副本与密钥默认保存到 `%LOCALAPPDATA%\wecom-automation`。缓存包含明文聊天数据和密钥，请按私人数据保管；客户端退出后可删除整个缓存目录，下次调用会重新生成。首次读取需要从运行中的企业微信进程提取密钥，通常比后续调用慢。
+
+可通过环境变量 `WEWORK_GROUP_CACHE` 指定缓存目录、`WEWORK_DATA_ROOT` 指定包含账号子目录的 WXWork 根目录、`WEWORK_KEY_SCAN_TIMEOUT` 指定密钥扫描秒数（默认 `25`）。这些变量沿用参考实现的名称。可选安装 `pycryptodome` 加速 AES 解密，未安装时使用内置实现。数据库和 UIA 细节均可能随客户端升级变化，使用前需在目标版本验证。接口按顺序调用，不支持多个线程同时操作同一客户端或缓存。
+
+数据库或深链失败的回退原因通过 Python `logging` 的 `wecom_automation._core` 日志记录，可启用 INFO 级别查看。

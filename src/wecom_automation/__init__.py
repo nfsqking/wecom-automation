@@ -5,6 +5,7 @@ from .api import (
     get_chat_msg,
     get_session_list,
     get_session_name,
+    open_group_chat,
     send_clip,
     send_message,
     switch_business,
@@ -18,4 +19,5 @@ __all__ = (
     "send_clip",
     "send_message",
     "switch_business",
+    "open_group_chat",
 )
